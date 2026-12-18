@@ -1,0 +1,98 @@
+name: flake-hunt
+
+on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: "Jest --maxWorkers variants (JSON list)"
+        default: "[1, 4]"
+      runs_per_job:
+        description: "Jest runs per job (20 jobs per variant)"
+        default: "1"
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        workers: ${{ fromJSON(inputs.workers) }}
+        job: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: orders_test
+        ports:
+          - 5432:5432
+
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/orders_test
+      JEST_JUNIT_OUTPUT_DIR: reports
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Run the suite
+        run: |
+          for i in $(seq 1 ${{ inputs.runs_per_job }}); do
+            # fresh Jest cache per run: cached timings would make Jest run in band
+            JEST_JUNIT_OUTPUT_NAME="junit-w${{ matrix.workers }}-j${{ matrix.job }}-r$i.xml" \
+              npx jest --maxWorkers=${{ matrix.workers }} --cacheDirectory "$RUNNER_TEMP/jest-$i" \
+              --ci --reporters=default --reporters=jest-junit \
+              || echo "run $i failed"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit-w${{ matrix.workers }}-j${{ matrix.job }}
+          path: reports/
+
+  summary:
+    needs: hunt
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: junit-*
+          path: all
+          merge-multiple: true
+
+      - name: Failure rate per variant
+        shell: python
+        run: |
+          import collections, glob, os, re
+          import xml.etree.ElementTree as ET
+
+          runs = collections.defaultdict(lambda: [0, 0])
+          failing = collections.Counter()
+          for path in sorted(glob.glob("all/*.xml")):
+              workers = re.search(r"-w(\d+)-", path).group(1)
+              failed = False
+              for case in ET.parse(path).getroot().iter("testcase"):
+                  if case.find("failure") is not None or case.find("error") is not None:
+                      failed = True
+                      failing[(workers, case.get("name"))] += 1
+              runs[workers][0] += 1
+              runs[workers][1] += failed
+
+          out = ["## Flake hunt", "", "| maxWorkers | runs | failed runs | failure rate |", "|---|---|---|---|"]
+          for w, (n, f) in sorted(runs.items(), key=lambda kv: int(kv[0])):
+              out.append(f"| {w} | {n} | {f} | {100 * f / n:.0f}% |")
+          out += ["", "| maxWorkers | failing test | failures |", "|---|---|---|"]
+          for (w, name), count in sorted(failing.items(), key=lambda kv: (int(kv[0][0]), -kv[1])):
+              out.append(f"| {w} | {name} | {count} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(out) + "\n")
