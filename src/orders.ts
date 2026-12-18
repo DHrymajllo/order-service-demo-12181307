@@ -95,9 +95,19 @@ export async function createOrder(
     const result = await client.query(
       `INSERT INTO orders (customer_id, status, total_cents, items, idempotency_key)
        VALUES ($1, 'pending', $2, $3, $4)
+       ON CONFLICT (customer_id, idempotency_key) DO NOTHING
        RETURNING *`,
       [input.customerId, total, JSON.stringify(input.items), input.idempotencyKey ?? null],
     );
+    if (result.rows.length === 0) {
+      // Another request with the same key committed first: return its order.
+      const existing = await client.query(
+        'SELECT * FROM orders WHERE customer_id = $1 AND idempotency_key = $2',
+        [input.customerId, input.idempotencyKey],
+      );
+      await client.query('COMMIT');
+      return { order: rowToOrder(existing.rows[0]), created: false };
+    }
     await client.query('COMMIT');
     return { order: rowToOrder(result.rows[0]), created: true };
   } catch (err) {
